@@ -100,7 +100,7 @@ jobs:
             fi
           }
           trap restore_project_gemini_settings EXIT
-          if [[ -f "$PROJECT_GEMINI_SETTINGS" ]]; then
+          if [[ -e "$PROJECT_GEMINI_SETTINGS" || -L "$PROJECT_GEMINI_SETTINGS" ]]; then
             mv "$PROJECT_GEMINI_SETTINGS" "$SAVED_PROJECT_GEMINI_SETTINGS"
           fi
 
