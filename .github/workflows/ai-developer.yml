@@ -17,8 +17,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ai-developer-${{ github.run_id }}
+  group: ai-developer-${{ inputs.target_repository }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   develop:
@@ -64,12 +65,15 @@ jobs:
           node-version: '22'
 
       - name: Install Gemini CLI
-        run: npm install --global @google/gemini-cli
+        run: npm install --global @google/gemini-cli@0.74.0
 
       - name: Run AI developer
+        id: agent
+        continue-on-error: true
         working-directory: target
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_SYSTEM_SETTINGS_PATH: ${{ runner.temp }}/gemini-system-settings.json
           AI_TASK: ${{ inputs.task }}
         shell: bash
         run: |
@@ -79,21 +83,30 @@ jobs:
             exit 1
           fi
 
-          # Загружаем постоянные общие инструкции из центрального GitHub-репозитория.
-          # Инструкции целевого проекта имеют приоритет для его локальных соглашений.
+          # Общие инструкции агента хранятся отдельно от целевого проекта.
           mkdir -p "$HOME/.gemini"
           cp "$GITHUB_WORKSPACE/agent-config/GEMINI.md" "$HOME/.gemini/GEMINI.md"
 
-          # Ограничиваем повторы и длину сессии Gemini CLI.
-          # Настройки находятся только на временном runner, целевой проект не меняется.
-          cat > "$HOME/.gemini/settings.json" <<'SETTINGS'
+          # Системный settings-файл имеет приоритет над настройками целевого репозитория.
+          # Allowlist оставляет только файловые инструменты; shell и web-инструменты отключены.
+          cat > "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" <<'SETTINGS'
           {
             "general": {
-              "maxAttempts": 2,
+              "maxAttempts": 1,
               "retryFetchErrors": false
             },
             "model": {
               "maxSessionTurns": 12
+            },
+            "tools": {
+              "core": [
+                "read_file",
+                "write_file",
+                "replace",
+                "glob",
+                "grep_search",
+                "list_directory"
+              ]
             }
           }
           SETTINGS
@@ -109,24 +122,58 @@ jobs:
           - Сохраняй существующее поведение, если задача явно не требует его изменить.
           - Не добавляй секреты, токены, пароли или личные данные в файлы и вывод.
           - Не меняй настройки биллинга, не пытайся обходить лимиты сервисов.
-          - Запусти подходящие тесты, проверки и сборку, если они предусмотрены проектом.
+          - Используй доступные файловые инструменты; запуск команд и тестов в этой сессии отключён.
           - Если задача опасна, неоднозначна или требует недоступных данных, не выдумывай результат: объясни блокер в итоговом отчёте.
           - Не создавай коммиты и не выполняй push самостоятельно. Изменения будут сохранены отдельным Pull Request автоматически.
-          - В конце кратко перечисли изменения, проверки и оставшиеся проблемы на русском языке.
+          - В конце кратко перечисли изменения и оставшиеся проблемы на русском языке.
           PROMPT
           printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
           gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo --skip-trust
 
-      - name: Check patch formatting
+      - name: Detect workspace changes
+        id: changes
+        if: always() && steps.agent.outcome != 'cancelled'
         working-directory: target
         shell: bash
         run: |
           set -euo pipefail
-          git diff --check
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --short
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Изменений нет."
+          fi
+
+      - name: Prepare patch backup
+        id: backup
+        if: always() && steps.changes.outputs.changed == 'true'
+        continue-on-error: true
+        working-directory: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Добавляем intent-to-add для новых файлов, чтобы они попали в diff-резервную копию.
+          git add -N -- .
+          git diff --binary HEAD -- . > "$RUNNER_TEMP/agent-work.patch"
+          test -s "$RUNNER_TEMP/agent-work.patch"
+
+      - name: Check patch formatting
+        id: patch_check
+        if: always() && steps.changes.outputs.changed == 'true'
+        continue-on-error: true
+        working-directory: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check HEAD
           echo "Изменения:"
           git status --short
 
       - name: Create Pull Request
+        id: pr
+        if: always() && steps.agent.outcome != 'cancelled' && steps.changes.outputs.changed == 'true'
+        continue-on-error: true
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GH_PAT }}
@@ -134,7 +181,7 @@ jobs:
           commit-message: 'AI Developer: apply requested changes'
           branch: ai-developer/run-${{ github.run_id }}
           delete-branch: true
-          title: 'AI Developer: ${{ inputs.target_repository }}'
+          title: "${{ steps.agent.outcome == 'failure' && '[PARTIAL] ' || '' }}AI Developer: ${{ inputs.target_repository }}"
           body: |
             Автоматические изменения по задаче, переданной через центральный репозиторий AI-Developer.
 
@@ -143,5 +190,27 @@ jobs:
             **Задача:**
             ${{ inputs.task }}
 
-            Проверьте изменения и результаты Actions перед слиянием.
+            **Результат Gemini CLI:** ${{ steps.agent.outcome }}
+            **Проверка diff:** ${{ steps.patch_check.outcome }}
+
+            Если указан PARTIAL, сессия Gemini завершилась ошибкой; проверьте изменения особенно внимательно.
+            Перед слиянием обязательно проверьте изменения и результаты проверок.
+
           draft: true
+
+      - name: Upload patch backup
+        id: artifact
+        if: always() && steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-work-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agent-work.patch
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Report incomplete run
+        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
+        shell: bash
+        run: |
+          echo "Gemini, patch backup, Draft PR или загрузка artifact завершились с ошибкой. Проверьте шаги выше."
+          exit 1
