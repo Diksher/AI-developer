@@ -70,6 +70,22 @@ jobs:
             echo "Не найден секрет GEMINI_API_KEY."
             exit 1
           fi
+
+          # Ограничиваем повторы и длину сессии Gemini CLI.
+          # Настройки находятся только на временном runner, целевой проект не меняется.
+          mkdir -p "$HOME/.gemini"
+          cat > "$HOME/.gemini/settings.json" <<'SETTINGS'
+          {
+            "general": {
+              "maxAttempts": 2,
+              "retryFetchErrors": false
+            },
+            "model": {
+              "maxSessionTurns": 12
+            }
+          }
+          SETTINGS
+
           cat > "$RUNNER_TEMP/ai-developer-prompt.txt" <<'PROMPT'
           Ты — опытный автономный разработчик программного обеспечения. Выполняй задачу в текущем Git-репозитории.
 
