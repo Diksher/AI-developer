@@ -127,7 +127,7 @@ jobs:
           - Не создавай коммиты и не выполняй push самостоятельно. Изменения будут сохранены отдельным Pull Request автоматически.
           - В конце кратко перечисли изменения и оставшиеся проблемы на русском языке.
           PROMPT
-          printf '\\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\\n%s\\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
+          printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
           gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo --skip-trust
 
       - name: Detect workspace changes
