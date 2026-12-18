@@ -86,7 +86,7 @@ jobs:
           - В конце кратко перечисли изменения, проверки и оставшиеся проблемы на русском языке.
           PROMPT
           printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
-          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo
+          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo --skip-trust
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v7
