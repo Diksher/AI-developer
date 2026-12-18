@@ -209,7 +209,7 @@ jobs:
           retention-days: 7
 
       - name: Report incomplete run
-        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
+        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.patch_check.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
         shell: bash
         run: |
           echo "Gemini, patch backup, Draft PR или загрузка artifact завершились с ошибкой. Проверьте шаги выше."
