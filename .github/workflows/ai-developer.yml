@@ -41,6 +41,14 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout agent instructions
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: agent-config
+          persist-credentials: false
+
       - name: Checkout target repository
         uses: actions/checkout@v4
         with:
@@ -71,9 +79,13 @@ jobs:
             exit 1
           fi
 
+          # Загружаем постоянные общие инструкции из центрального GitHub-репозитория.
+          # Инструкции целевого проекта имеют приоритет для его локальных соглашений.
+          mkdir -p "$HOME/.gemini"
+          cp "$GITHUB_WORKSPACE/agent-config/GEMINI.md" "$HOME/.gemini/GEMINI.md"
+
           # Ограничиваем повторы и длину сессии Gemini CLI.
           # Настройки находятся только на временном runner, целевой проект не меняется.
-          mkdir -p "$HOME/.gemini"
           cat > "$HOME/.gemini/settings.json" <<'SETTINGS'
           {
             "general": {
@@ -90,7 +102,8 @@ jobs:
           Ты — опытный автономный разработчик программного обеспечения. Выполняй задачу в текущем Git-репозитории.
 
           Правила:
-          - Сначала изучи структуру, README, существующую архитектуру, инструкции проекта и связанные файлы.
+          - Сначала изучи структуру, README, существующую архитектуру, инструкции проекта (GEMINI.md, AGENTS.md, CONTRIBUTING.md) и связанные файлы.
+          - Общие обязательные правила находятся в загруженном GEMINI.md; дополнительно соблюдай инструкции целевого проекта.
           - Не переписывай проект целиком и не меняй технологии без необходимости.
           - Вноси минимальные, качественные и согласованные изменения.
           - Сохраняй существующее поведение, если задача явно не требует его изменить.
@@ -103,6 +116,15 @@ jobs:
           PROMPT
           printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
           gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo --skip-trust
+
+      - name: Check patch formatting
+        working-directory: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check
+          echo "Изменения:"
+          git status --short
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v7
