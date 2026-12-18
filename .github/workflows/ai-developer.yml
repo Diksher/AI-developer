@@ -73,6 +73,7 @@ jobs:
         working-directory: target
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_HOME: ${{ runner.temp }}/gemini-home
           GEMINI_CLI_SYSTEM_SETTINGS_PATH: ${{ runner.temp }}/gemini-system-settings.json
           AI_TASK: ${{ inputs.task }}
         shell: bash
@@ -83,9 +84,25 @@ jobs:
             exit 1
           fi
 
-          # Общие инструкции агента хранятся отдельно от целевого проекта.
-          mkdir -p "$HOME/.gemini"
-          cp "$GITHUB_WORKSPACE/agent-config/GEMINI.md" "$HOME/.gemini/GEMINI.md"
+          # Изолируем пользовательские настройки Gemini от runner и целевого проекта.
+          mkdir -p "$GEMINI_CLI_HOME/.gemini"
+          cp "$GITHUB_WORKSPACE/agent-config/GEMINI.md" "$GEMINI_CLI_HOME/.gemini/GEMINI.md"
+
+          # Проектный settings.json может запускать MCP-серверы с доступом к окружению.
+          # Временно убираем его на время сессии и гарантированно восстанавливаем после CLI.
+          PROJECT_GEMINI_SETTINGS="$PWD/.gemini/settings.json"
+          SAVED_PROJECT_GEMINI_SETTINGS="$RUNNER_TEMP/target-gemini-settings.json"
+          restore_project_gemini_settings() {
+            if [[ -f "$SAVED_PROJECT_GEMINI_SETTINGS" ]]; then
+              mkdir -p "$(dirname "$PROJECT_GEMINI_SETTINGS")"
+              rm -f "$PROJECT_GEMINI_SETTINGS"
+              mv "$SAVED_PROJECT_GEMINI_SETTINGS" "$PROJECT_GEMINI_SETTINGS"
+            fi
+          }
+          trap restore_project_gemini_settings EXIT
+          if [[ -f "$PROJECT_GEMINI_SETTINGS" ]]; then
+            mv "$PROJECT_GEMINI_SETTINGS" "$SAVED_PROJECT_GEMINI_SETTINGS"
+          fi
 
           # Системный settings-файл имеет приоритет над настройками целевого репозитория.
           # Allowlist оставляет только файловые инструменты; shell и web-инструменты отключены.
@@ -97,6 +114,9 @@ jobs:
             },
             "model": {
               "maxSessionTurns": 12
+            },
+            "mcp": {
+              "allowed": ["__ai_developer_no_mcp_servers__"]
             },
             "tools": {
               "core": [
