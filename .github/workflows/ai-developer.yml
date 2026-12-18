@@ -93,7 +93,7 @@ jobs:
           PROJECT_GEMINI_SETTINGS="$PWD/.gemini/settings.json"
           SAVED_PROJECT_GEMINI_SETTINGS="$RUNNER_TEMP/target-gemini-settings.json"
           restore_project_gemini_settings() {
-            if [[ -f "$SAVED_PROJECT_GEMINI_SETTINGS" ]]; then
+            if [[ -e "$SAVED_PROJECT_GEMINI_SETTINGS" || -L "$SAVED_PROJECT_GEMINI_SETTINGS" ]]; then
               mkdir -p "$(dirname "$PROJECT_GEMINI_SETTINGS")"
               rm -f "$PROJECT_GEMINI_SETTINGS"
               mv "$SAVED_PROJECT_GEMINI_SETTINGS" "$PROJECT_GEMINI_SETTINGS"
