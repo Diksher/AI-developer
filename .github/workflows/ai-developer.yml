@@ -1,0 +1,109 @@
+name: AI Developer
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repository:
+        description: 'Целевой репозиторий в формате Diksher/Taxi-Profit'
+        required: true
+        type: string
+        default: 'Diksher/Taxi-Profit'
+      task:
+        description: 'Задача для ИИ-разработчика (пиши по-русски)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-developer-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  develop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          TARGET_REPOSITORY: ${{ inputs.target_repository }}
+          TASK: ${{ inputs.task }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Некорректное имя репозитория. Используй формат owner/repo."
+            exit 1
+          fi
+          if [[ -z "${TASK//[[:space:]]/}" ]]; then
+            echo "Задача не может быть пустой."
+            exit 1
+          fi
+
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.target_repository }}
+          token: ${{ secrets.GH_PAT }}
+          path: target
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Gemini CLI
+        run: npm install --global @google/gemini-cli
+
+      - name: Run AI developer
+        working-directory: target
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_TASK: ${{ inputs.task }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+            echo "Не найден секрет GEMINI_API_KEY."
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/ai-developer-prompt.txt" <<'PROMPT'
+          Ты — опытный автономный разработчик программного обеспечения. Выполняй задачу в текущем Git-репозитории.
+
+          Правила:
+          - Сначала изучи структуру, README, существующую архитектуру, инструкции проекта и связанные файлы.
+          - Не переписывай проект целиком и не меняй технологии без необходимости.
+          - Вноси минимальные, качественные и согласованные изменения.
+          - Сохраняй существующее поведение, если задача явно не требует его изменить.
+          - Не добавляй секреты, токены, пароли или личные данные в файлы и вывод.
+          - Не меняй настройки биллинга, не пытайся обходить лимиты сервисов.
+          - Запусти подходящие тесты, проверки и сборку, если они предусмотрены проектом.
+          - Если задача опасна, неоднозначна или требует недоступных данных, не выдумывай результат: объясни блокер в итоговом отчёте.
+          - Не создавай коммиты и не выполняй push самостоятельно. Изменения будут сохранены отдельным Pull Request автоматически.
+          - В конце кратко перечисли изменения, проверки и оставшиеся проблемы на русском языке.
+          PROMPT
+          printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
+          gemini --help | head -n 2
+          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --yolo
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GH_PAT }}
+          path: target
+          commit-message: 'AI Developer: apply requested changes'
+          branch: ai-developer/run-${{ github.run_id }}
+          delete-branch: true
+          title: 'AI Developer: ${{ inputs.target_repository }}'
+          body: |
+            Автоматические изменения по задаче, переданной через центральный репозиторий AI-Developer.
+
+            **Репозиторий:** `${{ inputs.target_repository }}`
+
+            **Задача:**
+            ${{ inputs.task }}
+
+            Проверьте изменения и результаты Actions перед слиянием.
+          draft: true
