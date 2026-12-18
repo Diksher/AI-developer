@@ -181,7 +181,7 @@ jobs:
           commit-message: 'AI Developer: apply requested changes'
           branch: ai-developer/run-${{ github.run_id }}
           delete-branch: true
-          title: '${{ steps.agent.outcome == 'failure' && '[PARTIAL] ' || '' }}AI Developer: ${{ inputs.target_repository }}'
+          title: "${{ steps.agent.outcome == 'failure' && '[PARTIAL] ' || '' }}AI Developer: ${{ inputs.target_repository }}"
           body: |
             Автоматические изменения по задаче, переданной через центральный репозиторий AI-Developer.
 
