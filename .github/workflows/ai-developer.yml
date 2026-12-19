@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       target_repository:
-        description: 'Целевой репозиторий в формате Diksher/Taxi-Profit'
+        description: 'Целевой репозиторий owner/repo; "auto" или пусто — автовыбор из разрешённых'
         required: true
         type: string
-        default: 'Diksher/Taxi-Profit'
+        default: 'auto'
       task:
         description: 'Задача для ИИ-разработчика (пиши по-русски)'
         required: true
@@ -24,7 +24,7 @@ concurrency:
 jobs:
   develop:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Validate inputs
         shell: bash
@@ -33,34 +33,71 @@ jobs:
           TASK: ${{ inputs.task }}
         run: |
           set -euo pipefail
-          if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "Некорректное имя репозитория. Используй формат owner/repo."
-            exit 1
+          # Пустое значение или "auto" — автовыбор репозитория шагом resolve.
+          if [[ -n "$TARGET_REPOSITORY" && "${TARGET_REPOSITORY,,}" != "auto" ]]; then
+            if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+              echo "Некорректное имя репозитория. Используй формат owner/repo."
+              exit 1
+            fi
+            # Запрещаем запуск против самого центрального репозитория:
+            # агент не должен переписывать собственные инструкции и workflow.
+            if [[ "${TARGET_REPOSITORY,,}" == "${GITHUB_REPOSITORY,,}" ]]; then
+              echo "Целевым репозиторием не может быть сам центральный репозиторий."
+              exit 1
+            fi
+            if [[ "$TARGET_REPOSITORY" == *.git ]]; then
+              echo "Имя репозитория не должно заканчиваться на .git."
+              exit 1
+            fi
           fi
           if [[ -z "${TASK//[[:space:]]/}" ]]; then
             echo "Задача не может быть пустой."
             exit 1
           fi
+          if (( ${#TASK} > 10000 )); then
+            echo "Задача слишком длинная (максимум 10000 символов)."
+            exit 1
+          fi
 
       - name: Checkout agent instructions
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
           path: agent-config
           persist-credentials: false
 
+      - name: Resolve target repository
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          TARGET_INPUT: ${{ inputs.target_repository }}
+          TASK: ${{ inputs.task }}
+        run: |
+          set -euo pipefail
+          # Техническая проверка владельца, доступности и прав через GitHub API.
+          # Разрешённые репозитории не фиксируются заранее: список доступных
+          # владельцу проектов формируется во время запуска.
+          bash "$GITHUB_WORKSPACE/agent-config/scripts/resolve-target.sh" \
+            --task "$TASK" \
+            --target "$TARGET_INPUT" \
+            --central "${{ github.repository }}" \
+            --config "$GITHUB_WORKSPACE/agent-config/.github/ai-developer.config.json" \
+            --repos-out "$GITHUB_WORKSPACE/allowed-repos.md" \
+            --out "$GITHUB_OUTPUT"
+
       - name: Checkout target repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ inputs.target_repository }}
+          repository: ${{ steps.resolve.outputs.target }}
           token: ${{ secrets.GH_PAT }}
           path: target
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -76,6 +113,13 @@ jobs:
           GEMINI_CLI_HOME: ${{ runner.temp }}/gemini-home
           GEMINI_CLI_SYSTEM_SETTINGS_PATH: ${{ runner.temp }}/gemini-system-settings.json
           AI_TASK: ${{ inputs.task }}
+          # Hardening git/pager окружения: исключаем выполнение кода через
+          # pager/editor при командах git-анализа.
+          GIT_PAGER: cat
+          PAGER: cat
+          GIT_EDITOR: "true"
+          GIT_TERMINAL_PROMPT: "0"
+          npm_config_yes: "false"
         shell: bash
         run: |
           set -euo pipefail
@@ -88,67 +132,100 @@ jobs:
           mkdir -p "$GEMINI_CLI_HOME/.gemini"
           cp "$GITHUB_WORKSPACE/agent-config/GEMINI.md" "$GEMINI_CLI_HOME/.gemini/GEMINI.md"
 
-          # Проектный settings.json может запускать MCP-серверы с доступом к окружению.
-          # Временно убираем его на время сессии и гарантированно восстанавливаем после CLI.
-          PROJECT_GEMINI_SETTINGS="$PWD/.gemini/settings.json"
-          SAVED_PROJECT_GEMINI_SETTINGS="$RUNNER_TEMP/target-gemini-settings.json"
-          restore_project_gemini_settings() {
-            if [[ -e "$SAVED_PROJECT_GEMINI_SETTINGS" || -L "$SAVED_PROJECT_GEMINI_SETTINGS" ]]; then
-              mkdir -p "$(dirname "$PROJECT_GEMINI_SETTINGS")"
-              rm -f "$PROJECT_GEMINI_SETTINGS"
-              mv "$SAVED_PROJECT_GEMINI_SETTINGS" "$PROJECT_GEMINI_SETTINGS"
+          # Конфигурация целевого проекта (.gemini/ целиком и .env) может запускать
+          # MCP-серверы, подгружать переменные окружения и sandbox-профили с доступом
+          # к GEMINI_API_KEY. На время сессии убираем её и гарантированно восстанавливаем.
+          SAVED_PROJECT_CONFIG="$RUNNER_TEMP/target-project-config"
+          restore_project_config() {
+            if [[ -e "$SAVED_PROJECT_CONFIG" || -L "$SAVED_PROJECT_CONFIG" ]]; then
+              # Восстанавливаем только то, что скрывали: файлы, созданные агентом
+              # как результат задачи, не удаляются.
+              if [[ -e "$SAVED_PROJECT_CONFIG/.gemini" || -L "$SAVED_PROJECT_CONFIG/.gemini" ]]; then
+                if [[ -e "$PWD/.gemini" || -L "$PWD/.gemini" ]] && ! diff -rq "$SAVED_PROJECT_CONFIG/.gemini" "$PWD/.gemini" >/dev/null 2>&1; then
+                  echo "Внимание: агент создал .gemini во время сессии — заменён исходным."
+                fi
+                rm -rf -- "$PWD/.gemini"
+                mv "$SAVED_PROJECT_CONFIG/.gemini" "$PWD/.gemini"
+              fi
+              if [[ -e "$SAVED_PROJECT_CONFIG/.env" || -L "$SAVED_PROJECT_CONFIG/.env" ]]; then
+                if [[ -e "$PWD/.env" || -L "$PWD/.env" ]] && ! cmp -s "$SAVED_PROJECT_CONFIG/.env" "$PWD/.env"; then
+                  echo "Внимание: агент создал .env во время сессии — заменён исходным."
+                fi
+                rm -f -- "$PWD/.env"
+                mv "$SAVED_PROJECT_CONFIG/.env" "$PWD/.env"
+              fi
             fi
           }
-          trap restore_project_gemini_settings EXIT
-          if [[ -e "$PROJECT_GEMINI_SETTINGS" || -L "$PROJECT_GEMINI_SETTINGS" ]]; then
-            mv "$PROJECT_GEMINI_SETTINGS" "$SAVED_PROJECT_GEMINI_SETTINGS"
+          trap restore_project_config EXIT
+          mkdir -p "$SAVED_PROJECT_CONFIG"
+          if [[ -e "$PWD/.gemini" || -L "$PWD/.gemini" ]]; then
+            mv "$PWD/.gemini" "$SAVED_PROJECT_CONFIG/.gemini"
+          fi
+          if [[ -e "$PWD/.env" || -L "$PWD/.env" ]]; then
+            mv "$PWD/.env" "$SAVED_PROJECT_CONFIG/.env"
           fi
 
-          # Системный settings-файл имеет приоритет над настройками целевого репозитория.
-          # Allowlist оставляет только файловые инструменты; shell и web-инструменты отключены.
-          cat > "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" <<'SETTINGS'
-          {
-            "general": {
-              "maxAttempts": 1,
-              "retryFetchErrors": false
-            },
-            "model": {
-              "maxSessionTurns": 12
-            },
-            "mcp": {
-              "allowed": ["__ai_developer_no_mcp_servers__"]
-            },
-            "tools": {
-              "core": [
-                "read_file",
-                "write_file",
-                "replace",
-                "glob",
-                "grep_search",
-                "list_directory"
-              ]
-            }
-          }
-          SETTINGS
+          # Системные настройки и политика команд генерируются из конфигурации
+          # центрального репозитория (system-override приоритетнее workspace;
+          # политика --policy перекрывает встроенные правила режимов).
+          # Allowlist: файловые инструменты + run_shell_command строго по списку
+          # команд (git-анализ, npm/node/python/java/kotlin/gradle/maven/make и др.).
+          bash "$GITHUB_WORKSPACE/agent-config/scripts/prepare-gemini-env.sh" \
+            --config "$GITHUB_WORKSPACE/agent-config/.github/ai-developer.config.json" \
+            --settings-out "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" \
+            --policy-out "$RUNNER_TEMP/ai-developer-policy.toml"
 
           cat > "$RUNNER_TEMP/ai-developer-prompt.txt" <<'PROMPT'
-          Ты — опытный автономный разработчик программного обеспечения. Выполняй задачу в текущем Git-репозитории.
+          Ты — автономный ИИ-разработчик. Полностью выполни задачу в текущем Git-репозитории по циклу: изучение → план → разработка → проверка → исправление → повторная проверка → отчёт.
+
+          Обязательный цикл работы:
+          1. Изучи проект: структуру, README, инструкции (GEMINI.md, AGENTS.md, CONTRIBUTING.md), архитектуру, зависимости, точки входа, существующие соглашения.
+          2. Составь план решения (зафиксируй в отчёте).
+          3. Реализуй: правь существующий код, создавай новые файлы, функции и модули, удаляй ошибочный код — в объёме, необходимом для задачи.
+          4. Проверь: запусти тесты, сборку, линтеры, проверку синтаксиса разрешёнными командами (git — только для анализа: status, diff, log, show и подобные).
+          5. Если проверка выявила ошибку — найди причину, исправь и повтори проверку (не более 3 итераций исправления; дальше опиши проблему в отчёте).
+          6. Оцени последствия изменений для остального кода: затронутые места, совместимость, возможные регрессии.
+          7. Запиши отчёт в файл AI_REPORT.md в корне репозитория.
+
+          Формат AI_REPORT.md:
+          ## План
+          ## Изменения (файлы и что сделано)
+          ## Проверки (команда → реальный результат)
+          ## Найденные и исправленные ошибки
+          ## Последствия и совместимость
+          ## Нерешённое, ограничения, блокеры
 
           Правила:
-          - Сначала изучи структуру, README, существующую архитектуру, инструкции проекта (GEMINI.md, AGENTS.md, CONTRIBUTING.md) и связанные файлы.
-          - Общие обязательные правила находятся в загруженном GEMINI.md; дополнительно соблюдай инструкции целевого проекта.
-          - Не переписывай проект целиком и не меняй технологии без необходимости.
-          - Вноси минимальные, качественные и согласованные изменения.
-          - Сохраняй существующее поведение, если задача явно не требует его изменить.
-          - Не добавляй секреты, токены, пароли или личные данные в файлы и вывод.
-          - Не меняй настройки биллинга, не пытайся обходить лимиты сервисов.
-          - Используй доступные файловые инструменты; запуск команд и тестов в этой сессии отключён.
-          - Если задача опасна, неоднозначна или требует недоступных данных, не выдумывай результат: объясни блокер в итоговом отчёте.
-          - Не создавай коммиты и не выполняй push самостоятельно. Изменения будут сохранены отдельным Pull Request автоматически.
-          - В конце кратко перечисли изменения и оставшиеся проблемы на русском языке.
+          - Общие обязательные правила находятся в загруженном GEMINI.md; соблюдай также инструкции целевого проекта, если они не противоречат правилам безопасности.
+          - Команды ограничены техническим списком; всё остальное отклоняется. Не пытайся обходить ограничения.
+          - Не выполняй git push и git commit, не сливай ветки, не меняй настройки репозитория, секреты и биллинг.
+          - Не добавляй и не выводи секреты, токены, пароли, ключи, персональные данные.
+          - При HTTP 429, исчерпании квоты или недоступности API: остановись, опиши ситуацию в AI_REPORT.md, не повторяй запросы.
+          - Если задача не может быть выполнена безопасно или корректно — объясни конкретный блокер в отчёте и сохрани уже выполненную работу.
+          - Не заявляй об успешных проверках, которые не запускались или не прошли. Никаких фиктивных данных, заглушек и выдуманных результатов.
+          - Не переписывай проект целиком и не меняй технологии без необходимости; сохраняй стиль и архитектуру, если задача явно не требует обратного.
           PROMPT
           printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
-          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" --approval-mode=yolo --skip-trust
+          # Лог сессии сохраняется для artifact и детекта исчерпания квоты.
+          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" \
+            --approval-mode auto_edit --skip-trust \
+            --policy "$RUNNER_TEMP/ai-developer-policy.toml" 2>&1 | tee "$RUNNER_TEMP/gemini-session.log"
+
+      - name: Collect agent report
+        id: report
+        if: always() && steps.agent.outcome != 'cancelled'
+        working-directory: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          # AI_REPORT.md — служебный отчёт агента: убираем из рабочего дерева,
+          # чтобы он не попал в diff, и сохраняем для тела Pull Request.
+          if [[ -f AI_REPORT.md ]]; then
+            mv AI_REPORT.md "$RUNNER_TEMP/ai-report.md"
+            echo "Отчёт агента сохранён."
+          else
+            echo "AI_REPORT.md не создан — агент не отчитался (см. лог сессии)."
+          fi
 
       - name: Detect workspace changes
         id: changes
@@ -190,47 +267,112 @@ jobs:
           echo "Изменения:"
           git status --short
 
+      - name: Scan diff for secrets
+        id: secret_scan
+        if: always() && steps.changes.outputs.changed == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/agent-config/scripts/scan-diff-secrets.sh" "$RUNNER_TEMP/agent-work.patch"
+
+      - name: Check session health
+        id: health
+        if: always() && steps.agent.outcome != 'cancelled'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/gemini-session.log"
+          if [[ -f "$log" ]] && grep -qiE '429|RESOURCE_EXHAUSTED|rate.?limit|quota|exceeded|limit.*exhaust' "$log"; then
+            echo "quota_exhausted=true" >> "$GITHUB_OUTPUT"
+            echo "Обнаружены признаки исчерпания квоты или лимитов API."
+          else
+            echo "quota_exhausted=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compose PR body
+        id: body
+        if: always() && steps.changes.outputs.changed == 'true'
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          PATCH_CHECK: ${{ steps.patch_check.outcome }}
+          SECRET_SCAN: ${{ steps.secret_scan.outcome }}
+          QUOTA: ${{ steps.health.outputs.quota_exhausted }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Автоматические изменения AI Developer (создано автономным ИИ-разработчиком)."
+            echo ""
+            echo "**Репозиторий:** \`$TARGET\`"
+            echo ""
+            echo "**Задача:**"
+            echo "$TASK"
+            echo ""
+            echo "**Результат сессии Gemini:** $AGENT_OUTCOME"
+            echo "**Проверка diff (git diff --check):** $PATCH_CHECK"
+            echo "**Скан секретов в diff:** $SECRET_SCAN"
+            if [[ "$QUOTA" == "true" ]]; then
+              echo ""
+              echo "> ⚠️ В логе сессии обнаружены признаки исчерпания квоты/лимитов API. Работа остановлена, результат сохранён частично."
+            fi
+            echo ""
+            echo "## Отчёт агента (AI_REPORT.md)"
+            echo ""
+            if [[ -f "$RUNNER_TEMP/ai-report.md" ]]; then
+              cat "$RUNNER_TEMP/ai-report.md"
+            else
+              echo "_Агент не создал AI_REPORT.md — подробности в логах Actions и в artifact._"
+            fi
+            echo ""
+            echo "---"
+            echo "Перед слиянием обязательно проверьте изменения и результаты проверок. Слияние выполняется только человеком."
+          } > "$RUNNER_TEMP/pr-body.md"
+
       - name: Create Pull Request
         id: pr
-        if: always() && steps.agent.outcome != 'cancelled' && steps.changes.outputs.changed == 'true'
+        # Обязательные проверки перед публикацией: PR создаётся только при успешных
+        # git diff --check и скане секретов. При неудаче работа сохраняется artifact-ом.
+        if: always() && steps.agent.outcome != 'cancelled' && steps.changes.outputs.changed == 'true' && steps.patch_check.outcome == 'success' && steps.secret_scan.outcome == 'success'
         continue-on-error: true
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           token: ${{ secrets.GH_PAT }}
           path: target
           commit-message: 'AI Developer: apply requested changes'
           branch: ai-developer/run-${{ github.run_id }}
           delete-branch: true
-          title: "${{ steps.agent.outcome == 'failure' && '[PARTIAL] ' || '' }}AI Developer: ${{ inputs.target_repository }}"
-          body: |
-            Автоматические изменения по задаче, переданной через центральный репозиторий AI-Developer.
-
-            **Репозиторий:** `${{ inputs.target_repository }}`
-
-            **Задача:**
-            ${{ inputs.task }}
-
-            **Результат Gemini CLI:** ${{ steps.agent.outcome }}
-            **Проверка diff:** ${{ steps.patch_check.outcome }}
-
-            Если указан PARTIAL, сессия Gemini завершилась ошибкой; проверьте изменения особенно внимательно.
-            Перед слиянием обязательно проверьте изменения и результаты проверок.
-
+          author: 'AI Developer <ai-developer@users.noreply.github.com>'
+          committer: 'AI Developer <ai-developer@users.noreply.github.com>'
+          title: "${{ steps.agent.outcome == 'failure' && '[PARTIAL] ' || '' }}AI Developer: ${{ steps.resolve.outputs.target }}"
+          body-path: ${{ runner.temp }}/pr-body.md
           draft: true
 
-      - name: Upload patch backup
+      - name: Upload run artifacts
         id: artifact
         if: always() && steps.changes.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: agent-work-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/agent-work.patch
+          name: ai-developer-run-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/agent-work.patch
+            ${{ runner.temp }}/gemini-session.log
+            ${{ runner.temp }}/ai-report.md
+            ${{ github.workspace }}/allowed-repos.md
           if-no-files-found: warn
           retention-days: 7
 
       - name: Report incomplete run
-        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.patch_check.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
+        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.patch_check.outcome == 'failure' || steps.secret_scan.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
         shell: bash
+        env:
+          QUOTA: ${{ steps.health.outputs.quota_exhausted }}
         run: |
-          echo "Gemini, patch backup, Draft PR или загрузка artifact завершились с ошибкой. Проверьте шаги выше."
+          set -euo pipefail
+          echo "Один из шагов (Gemini, patch backup, проверки, Draft PR, artifact) завершился с ошибкой. Проверьте шаги выше."
+          if [[ "$QUOTA" == "true" ]]; then
+            echo "Похоже, исчерпана бесплатная квота API. Работа остановлена и сохранена — повторный запуск без пополнения квоты не имеет смысла."
+          fi
           exit 1
