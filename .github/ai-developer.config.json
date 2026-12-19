@@ -1,0 +1,67 @@
+{
+  "comment": "Конфигурация AI Developer. Названия репозиториев НЕ фиксируются: разрешённые владельцы задаются здесь, конкретный проект определяется при запуске (вручную или автоматически).",
+  "allowedOwners": [],
+  "maxTaskLength": 10000,
+  "session": {
+    "maxSessionTurns": 30,
+    "maxAttempts": 2,
+    "retryFetchErrors": true,
+    "timeoutMinutes": 45
+  },
+  "sandbox": {
+    "enabled": true
+  },
+  "commands": {
+    "comment": "Allowlist команд агента. Разрешены только указанные префиксы и подкоманды git; всё остальное блокируется политикой.",
+    "allowPrefixes": [
+      "npm",
+      "node",
+      "python3",
+      "python",
+      "pip3",
+      "pip",
+      "pytest",
+      "black",
+      "ruff",
+      "mypy",
+      "pylint",
+      "flake8",
+      "isort",
+      "java",
+      "javac",
+      "jar",
+      "kotlin",
+      "kotlinc",
+      "gradle",
+      "mvn",
+      "make",
+      "cmake",
+      "gcc",
+      "g++",
+      "go",
+      "cargo",
+      "dotnet",
+      "adb",
+      "sqlite3",
+      "yamllint",
+      "./gradlew",
+      "./mvnw",
+      "./node_modules/.bin/"
+    ],
+    "allowGitSubcommands": [
+      "status",
+      "diff",
+      "log",
+      "show",
+      "grep",
+      "ls-files",
+      "ls-tree",
+      "blame",
+      "rev-parse",
+      "describe",
+      "cat-file",
+      "shortlog",
+      "whatchanged"
+    ]
+  }
+}

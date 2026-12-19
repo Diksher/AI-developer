@@ -1,0 +1,34 @@
+[
+  {
+    "full_name": "Diksher/Taxi-Profit",
+    "owner": { "login": "Diksher" },
+    "description": "Учёт такси и выручки",
+    "topics": ["taxi", "finance"],
+    "permissions": { "push": true, "pull": true },
+    "updated_at": "2026-12-01T00:00:00Z"
+  },
+  {
+    "full_name": "Diksher/AI-developer",
+    "owner": { "login": "Diksher" },
+    "description": "Центральный репозиторий автономного ИИ-разработчика",
+    "topics": [],
+    "permissions": { "push": true, "pull": true },
+    "updated_at": "2026-12-18T00:00:00Z"
+  },
+  {
+    "full_name": "evil/malware",
+    "owner": { "login": "evil" },
+    "description": "сторонний репозиторий",
+    "topics": [],
+    "permissions": { "push": true, "pull": true },
+    "updated_at": "2026-12-17T00:00:00Z"
+  },
+  {
+    "full_name": "Diksher/Readonly",
+    "owner": { "login": "Diksher" },
+    "description": "проект без прав записи",
+    "topics": [],
+    "permissions": { "push": false, "pull": true },
+    "updated_at": "2026-12-16T00:00:00Z"
+  }
+]
