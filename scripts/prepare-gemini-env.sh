@@ -32,7 +32,7 @@ jq -e . "$CONFIG" >/dev/null || { echo "Некорректный JSON: $CONFIG" 
 
 max_turns=$(jq -r '.session.maxSessionTurns // 30' "$CONFIG")
 max_attempts=$(jq -r '.session.maxAttempts // 2' "$CONFIG")
-retry_fetch=$(jq -r '.session.retryFetchErrors // true' "$CONFIG")
+retry_fetch=$(jq -r '.session.retryFetchErrors // false' "$CONFIG")
 sandbox=$(jq -r '.sandbox.enabled // true' "$CONFIG")
 
 # --- settings.json (system-override) ---
