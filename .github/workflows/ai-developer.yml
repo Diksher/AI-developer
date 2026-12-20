@@ -24,7 +24,9 @@ concurrency:
 jobs:
   develop:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 12 минут на сессию агента + запас на установку/PR. Сессия жёстко
+    # ограничена timeout в шаге «Run AI developer».
+    timeout-minutes: 20
     steps:
       - name: Validate inputs
         shell: bash
@@ -200,20 +202,24 @@ jobs:
           - Команды ограничены техническим списком; всё остальное отклоняется. Не пытайся обходить ограничения.
           - Не выполняй git push и git commit, не сливай ветки, не меняй настройки репозитория, секреты и биллинг.
           - Не добавляй и не выводи секреты, токены, пароли, ключи, персональные данные.
-          - При HTTP 429, исчерпании квоты или недоступности API: остановись, опиши ситуацию в AI_REPORT.md, не повторяй запросы.
+          - При HTTP 429/503, сетевых ошибках, исчерпании квоты или недоступности API: остановись после второй подряд ошибки, опиши ситуацию в AI_REPORT.md, не повторяй запросы.
           - Если задача не может быть выполнена безопасно или корректно — объясни конкретный блокер в отчёте и сохрани уже выполненную работу.
           - Не заявляй об успешных проверках, которые не запускались или не прошли. Никаких фиктивных данных, заглушек и выдуманных результатов.
           - Не переписывай проект целиком и не меняй технологии без необходимости; сохраняй стиль и архитектуру, если задача явно не требует обратного.
           PROMPT
           printf '\nЗАДАЧА ПОЛЬЗОВАТЕЛЯ:\n%s\n' "$AI_TASK" >> "$RUNNER_TEMP/ai-developer-prompt.txt"
           # Лог сессии сохраняется для artifact и детекта исчерпания квоты.
-          gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" \
+          # Жёсткий лимит 12 минут на сессию: внутренние повторы Gemini CLI при
+          # 503/сетевых сбоях не должны растягивать выполнение. Код 124 (timeout)
+          # уводит запуск в PARTIAL-сценарий с сохранением лога и отчёта.
+          timeout --kill-after=30s 720 gemini --prompt "$(cat "$RUNNER_TEMP/ai-developer-prompt.txt")" \
             --approval-mode auto_edit --skip-trust \
             --policy "$RUNNER_TEMP/ai-developer-policy.toml" 2>&1 | tee "$RUNNER_TEMP/gemini-session.log"
 
       - name: Collect agent report
         id: report
-        if: always() && steps.agent.outcome != 'cancelled'
+        # Отчёт собирается и при ручной отмене — частичные результаты важны.
+        if: always()
         working-directory: target
         shell: bash
         run: |
@@ -229,7 +235,7 @@ jobs:
 
       - name: Detect workspace changes
         id: changes
-        if: always() && steps.agent.outcome != 'cancelled'
+        if: always()
         working-directory: target
         shell: bash
         run: |
@@ -352,7 +358,9 @@ jobs:
 
       - name: Upload run artifacts
         id: artifact
-        if: always() && steps.changes.outputs.changed == 'true'
+        # Артефакты (хотя бы лог сессии) выгружаются всегда — включая отмену
+        # и сбои сервиса, чтобы диагностика не зависела от наличия изменений.
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ai-developer-run-${{ github.run_id }}-${{ github.run_attempt }}
@@ -365,13 +373,13 @@ jobs:
           retention-days: 7
 
       - name: Report incomplete run
-        if: always() && (steps.agent.outcome == 'failure' || steps.backup.outcome == 'failure' || steps.patch_check.outcome == 'failure' || steps.secret_scan.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
+        if: always() && (steps.agent.outcome == 'failure' || steps.agent.outcome == 'cancelled' || steps.backup.outcome == 'failure' || steps.patch_check.outcome == 'failure' || steps.secret_scan.outcome == 'failure' || steps.pr.outcome == 'failure' || steps.artifact.outcome == 'failure')
         shell: bash
         env:
           QUOTA: ${{ steps.health.outputs.quota_exhausted }}
         run: |
           set -euo pipefail
-          echo "Один из шагов (Gemini, patch backup, проверки, Draft PR, artifact) завершился с ошибкой. Проверьте шаги выше."
+          echo "Запуск завершился с ошибкой или был отменён (Gemini, patch backup, проверки, Draft PR, artifact). Проверьте шаги выше; лог сессии и артефакты сохранены."
           if [[ "$QUOTA" == "true" ]]; then
             echo "Похоже, исчерпана бесплатная квота API. Работа остановлена и сохранена — повторный запуск без пополнения квоты не имеет смысла."
           fi
