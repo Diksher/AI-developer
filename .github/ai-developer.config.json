@@ -5,8 +5,8 @@
   "session": {
     "maxSessionTurns": 30,
     "maxAttempts": 2,
-    "retryFetchErrors": true,
-    "timeoutMinutes": 45
+    "retryFetchErrors": false,
+    "timeoutMinutes": 20
   },
   "sandbox": {
     "enabled": true
